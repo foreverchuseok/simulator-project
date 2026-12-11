@@ -36,6 +36,69 @@
     const CWT_ROPE_END_DY = 0.31; // 균형추 소켓 상단 = 균형추 로컬 CWT_H/2 + 0.31
 
     let _hitchSpringGeo = null;
+    let _hitchRodCotterGeo = null;
+    let _hitchClevisCotterGeo = null;
+
+    // 분할핀(Cotter Pin / Split Pin) 지오메트리:
+    // 로컬 X축으로 축(반경 shaftR)을 관통하며 -X에 둥근 눈고리(eye), +X에 비대칭 길이의 V자 벌림 두 다리를 만든다.
+    function createCotterPinGeo(shaftR, wireR, eyeR, legA, legB, tubularSegs = 40, radialSegs = 6) {
+      const g = wireR * 0.88; // 관통부 두 가닥 중심 Y 간격 (밀착)
+      const neckX = -(shaftR + wireR * 1.1);
+      const eyeCx = -(shaftR + wireR * 1.4 + eyeR);
+      const pts = [
+        // 다리 1 끝(약간 짧음) → 관통 출구
+        new THREE.Vector3(shaftR + legA.x, legA.y, legA.z),
+        new THREE.Vector3(shaftR + legA.x * 0.58, g + (legA.y - g) * 0.52, legA.z * 0.48),
+        new THREE.Vector3(shaftR + legA.x * 0.22, g + (legA.y - g) * 0.14, legA.z * 0.12),
+        new THREE.Vector3(shaftR, g, 0),
+        // 관통부 상단 가닥 (+X → -X)
+        new THREE.Vector3(0, g, 0),
+        new THREE.Vector3(-shaftR, g, 0),
+        // 둥근 눈고리 (Eye)
+        new THREE.Vector3(neckX, g * 1.35, 0),
+        new THREE.Vector3(eyeCx + eyeR * 0.45,  eyeR, 0),
+        new THREE.Vector3(eyeCx - eyeR * 0.45,  eyeR, 0),
+        new THREE.Vector3(eyeCx - eyeR,  eyeR * 0.42, 0),
+        new THREE.Vector3(eyeCx - eyeR, -eyeR * 0.42, 0),
+        new THREE.Vector3(eyeCx - eyeR * 0.45, -eyeR, 0),
+        new THREE.Vector3(eyeCx + eyeR * 0.45, -eyeR, 0),
+        new THREE.Vector3(neckX, -g * 1.35, 0),
+        // 관통부 하단 가닥 (-X → +X)
+        new THREE.Vector3(-shaftR, -g, 0),
+        new THREE.Vector3(0, -g, 0),
+        new THREE.Vector3(shaftR, -g, 0),
+        // 다리 2(약간 김, KS 표준 비대칭)
+        new THREE.Vector3(shaftR + legB.x * 0.22, -g + (legB.y + g) * 0.14, legB.z * 0.12),
+        new THREE.Vector3(shaftR + legB.x * 0.58, -g + (legB.y + g) * 0.52, legB.z * 0.48),
+        new THREE.Vector3(shaftR + legB.x, legB.y, legB.z)
+      ];
+      const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal', 0.5);
+      const geo = new THREE.TubeGeometry(curve, tubularSegs, wireR, radialSegs, false);
+      // 양쪽 다리 절단면 캡을 닫아 클로즈업에서도 속이 비지 않게 마감한다.
+      const pos = geo.attributes.position, norm = geo.attributes.normal, uv = geo.attributes.uv;
+      const stride = radialSegs + 1, endRing = tubularSegs * stride;
+      const oldCount = pos.count, newPos = new Float32Array((oldCount + 2) * 3);
+      const newNorm = new Float32Array((oldCount + 2) * 3), newUv = new Float32Array((oldCount + 2) * 2);
+      newPos.set(pos.array); newNorm.set(norm.array); newUv.set(uv.array);
+      const p0 = curve.getPoint(0), p1 = curve.getPoint(1);
+      const t0 = curve.getTangent(0).negate(), t1 = curve.getTangent(1);
+      newPos.set([p0.x, p0.y, p0.z, p1.x, p1.y, p1.z], oldCount * 3);
+      newNorm.set([t0.x, t0.y, t0.z, t1.x, t1.y, t1.z], oldCount * 3);
+      newUv.set([0, 0.5, 1, 0.5], oldCount * 2);
+      const oldIdx = geo.index.array, newIdx = new Uint16Array(oldIdx.length + radialSegs * 6);
+      newIdx.set(oldIdx);
+      let k = oldIdx.length;
+      for (let j = 0; j < radialSegs; j++) {
+        newIdx[k++] = oldCount;     newIdx[k++] = j + 1;           newIdx[k++] = j;
+        newIdx[k++] = oldCount + 1; newIdx[k++] = endRing + j;     newIdx[k++] = endRing + j + 1;
+      }
+      geo.setAttribute('position', new THREE.BufferAttribute(newPos, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(newNorm, 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(newUv, 2));
+      geo.setIndex(new THREE.BufferAttribute(newIdx, 1));
+      return geo;
+    }
+
     function buildBabbittHitch(parent, o) {
       // o: { name, plateTopY(빔 상면), beamBotY(빔 하면), ropeEndY(소켓 상단), plateW, plateD, plateMat,
       //      springs(기본 true — 균형추는 false: 현장 사진처럼 빔 밑에 와셔·더블너트·분할핀만) }
@@ -98,12 +161,32 @@
       const rodGeo = new THREE.CylinderGeometry(ROD_R, ROD_R, rodTop - rodBot, 12);
       const washerGeo = new THREE.CylinderGeometry(0.03, 0.03, WASHER_T, 20);
       const nutGeo = new THREE.CylinderGeometry(0.016, 0.016, NUT_H, 6);
-      const cotterGeo = new THREE.TorusGeometry(0.006, 0.0013, 5, 10);
+      // 하부 로드 끝단·상부 클레비스 핀 분할핀 (눈고리 + 관통 몸통 + 비대칭 V자 벌림 두 다리)
+      if (!_hitchRodCotterGeo) {
+        _hitchRodCotterGeo = createCotterPinGeo(
+          ROD_R, 0.00145, 0.0036,
+          { x: 0.013,  y:  0.0082, z:  0.0062 },
+          { x: 0.0155, y: -0.0092, z: -0.0068 },
+          44, 6
+        );
+      }
+      if (!_hitchClevisCotterGeo) {
+        _hitchClevisCotterGeo = createCotterPinGeo(
+          0.0045, 0.0010, 0.0025,
+          { x: 0.0082, y:  0.0050, z:  0.0020 },
+          { x: 0.0098, y: -0.0056, z: -0.0020 },
+          32, 5
+        );
+      }
+      const rodPinHoleGeo = new THREE.CylinderGeometry(0.0022, 0.0022, ROD_R * 2 + 0.0002, 10);
+      const clevisPinHoleGeo = new THREE.CylinderGeometry(0.0014, 0.0014, 0.0045 * 2 + 0.0002, 8);
       const socketGeo = new THREE.CylinderGeometry(SOCKET_RT, SOCKET_RB, SOCKET_L, 20);
       const collarGeo = new THREE.CylinderGeometry(SOCKET_RB, SOCKET_RB, COLLAR_L, 20);
       const lipGeo = new THREE.CylinderGeometry(SOCKET_RT + 0.002, SOCKET_RT + 0.002, 0.006, 20);
       const pinGeo = new THREE.CylinderGeometry(0.0045, 0.0045, SOCKET_RB * 2 + 0.014, 10);
       const slotGeo = new THREE.BoxGeometry(0.012, COLLAR_L * 0.8, 0.004);
+      const pinY = nutBot - 0.0105;
+      const cotterYaws = [0.18, -0.24, Math.PI - 0.15, -0.14, 0.24];
 
       ROPE_HITCH_XZ.forEach(([hx, hz], i) => {
         add(rodGeo, rodMat, hx, (rodTop + rodBot) / 2, hz);
@@ -115,14 +198,18 @@
         add(washerGeo, nutMat, hx, springBot - WASHER_T / 2, hz);
         add(nutGeo, nutMat, hx, springBot - WASHER_T - NUT_H / 2, hz);
         add(nutGeo, nutMat, hx, springBot - WASHER_T - NUT_H * 1.5, hz).rotation.y = Math.PI / 6;
-        add(cotterGeo, pinMat, hx + ROD_R + 0.003, nutBot - 0.009, hz).rotation.y = Math.PI / 2;
-        // 빔 위: 테이퍼 소켓(로프 진입 상단 좁음) + 클레비스 칼라·핀
+        const yaw = cotterYaws[i % cotterYaws.length];
+        add(rodPinHoleGeo, slotMat, hx, pinY, hz).rotation.set(0, yaw, Math.PI / 2);
+        add(_hitchRodCotterGeo, pinMat, hx, pinY, hz).rotation.y = yaw;
+        // 빔 위: 테이퍼 소켓(로프 진입 상단 좁음) + 클레비스 칼라·핀·분할핀
         add(socketGeo, socketMat, hx, socketBot + SOCKET_L / 2, hz);
         add(lipGeo, socketMat, hx, o.ropeEndY - 0.003, hz);
         add(collarGeo, socketMat, hx, collarMid, hz);
         for (const s of [-1, 1]) add(slotGeo, slotMat, hx, collarMid, hz + s * (SOCKET_RB - 0.0012));
         add(pinGeo, pinMat, hx, collarMid, hz).rotation.z = Math.PI / 2;
-        add(cotterGeo, pinMat, hx + SOCKET_RB + 0.006, collarMid, hz);
+        const clevisPinX = hx + SOCKET_RB + 0.0042;
+        add(clevisPinHoleGeo, slotMat, clevisPinX, collarMid, hz);
+        add(_hitchClevisCotterGeo, pinMat, clevisPinX, collarMid, hz).rotation.set(0, Math.PI / 2, -Math.PI / 2);
       });
       // 재질별 정적 배치 — 부모(carFrameGrp·cwtGrp) 로컬로 묶여 카·균형추 이동을 그대로 따른다.
       batchStaticChildren(grp, o.name);

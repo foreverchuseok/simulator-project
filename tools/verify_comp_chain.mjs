@@ -58,11 +58,14 @@ try {
   console.log('DIAG 1F:', JSON.stringify(diag1));
   assert.equal(diag1.ready, true, 'CompChain should be ready');
   assert.equal(diag1.hitchesReady, true, 'All 4 hitches should be mounted');
+  assert.equal(diag1.carSafetyBeamReady, true, 'Independent car safety beam should be mounted');
   assert.ok(diag1.pitFloorClearance > 0.04, `Pit floor clearance too small: ${diag1.pitFloorClearance}`);
   assert.ok(diag1.pitScreenClearance > 0.015, `Pit screen clearance too small: ${diag1.pitScreenClearance}`);
 
-  // 이중체결 기하 계약: 와이어는 빔 관통홀 외에는 프레임 속에 들어가지 않고(느슨·팽팽 모두),
-  // 1번 링크는 U-볼트 바닥 봉(X)에 걸리는 YZ 면, 2번 링크는 와이어가 지나는 XY 면이다.
+  // 이중체결 기하 계약:
+  // · 균형추: 와이어는 빔 관통홀 외에는 프레임 속에 들어가지 않는다(느슨·팽팽 모두).
+  // · 카 하부: 주 횡빔(구멍 없음)과 독립 보조 프레임(CarSafetyBeam)이 완전히 분리되고, 와이어는 두 빔·브라켓 어디에도 침투하지 않는다.
+  // · 1번 링크는 U-볼트 바닥 봉(X)에 걸리는 YZ 면, 2번 링크는 와이어가 지나는 XY 면이며, 와이어 재질은 UV+꼬임 텍스처를 가진다.
   const geo = await page.evaluate(() => {
     const g = CompChain.glb, out = { hitches: {} };
     const inv = new THREE.Matrix4(), rel = new THREE.Matrix4(), v = new THREE.Vector3(), d = new THREE.Vector3();
@@ -71,8 +74,11 @@ try {
       const frameH = h.endKind === 'cwt' ? cwtGrp.userData.model.bottomBeamH : g.carBeamH;
       h.root.updateWorldMatrix(true, true);
       inv.copy(h.root.matrixWorld).invert();
-      const r = { slackInside: 0, tautInside: 0, slackInBracket: 0, morph: h.wireMeshes.length };
+      const r = { slackInside: 0, tautInside: 0, slackInBracket: 0, slackInSecBeam: 0, morph: h.wireMeshes.length, wireTex: false, wireUv: false };
       for (const mesh of h.wireMeshes) {
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) if (m && m.name === 'CompChain_SafetyWire' && m.map) r.wireTex = true;
+        if (mesh.geometry.attributes.uv) r.wireUv = true;
         rel.multiplyMatrices(inv, mesh.matrixWorld);
         const pos = mesh.geometry.attributes.position, mp = mesh.geometry.morphAttributes.position[0];
         for (let i = 0; i < pos.count; i++) {
@@ -81,14 +87,21 @@ try {
             if (state === 'taut') { d.fromBufferAttribute(mp, i); if (mesh.geometry.morphTargetsRelative) v.add(d); else v.copy(d); }
             v.applyMatrix4(rel);
             const inFrame = v.y > 0.0005 && v.y < frameH && Math.abs(v.z) < D - 0.0005;
-            const inHole = Math.hypot(v.x, v.y - g.wireHoleUp) <= g.wireHoleR + 0.0006;
+            const inHole = h.endKind === 'cwt' && Math.hypot(v.x, v.y - g.wireHoleUp) <= g.wireHoleR + 0.0006;
             if (inFrame && !inHole) r[state + 'Inside']++;
             if (state === 'slack' && Math.abs(v.x) < 0.048 && v.y < 0 && v.y > -0.0445 && Math.abs(v.z) < 0.044) r.slackInBracket++;
+            if (h.endKind === 'car' && state === 'slack') {
+              const inSec = v.y > g.carSecBotY + 0.0005 && v.y < g.carBeamH && Math.abs(v.z - g.carSecZOffset) < g.carSecBeamD / 2 - 0.0005;
+              if (inSec) r.slackInSecBeam++;
+            }
           }
         }
       }
       out.hitches[key] = r;
     }
+    const b1 = carGrp.getObjectByName('compChainCarBeam');
+    const b2 = carGrp.getObjectByName('compChainCarSafetyBeam');
+    out.carBeamGap = (b1 && b2) ? (b1.position.z - g.carBeamD / 2) - (b2.position.z + g.carSecBeamD / 2) : -1;
     const inst = scene.getObjectByName('compChainLinks'), diag = CompChain.diagnostics();
     const N0 = diag.linksNominal, per = diag.linksPerStrand;
     const m = new THREE.Matrix4(), p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3(), n = new THREE.Vector3();
@@ -104,11 +117,15 @@ try {
     return out;
   });
   console.log('GEOMETRY:', JSON.stringify(geo));
+  assert.ok(geo.carBeamGap > 0.15, `Car primary and safety beams must be physically separated: gap=${geo.carBeamGap}`);
   for (const [key, r] of Object.entries(geo.hitches)) {
     assert.ok(r.morph > 0, `${key}: SafetyWire morph target missing`);
+    assert.equal(r.wireTex, true, `${key}: SafetyWire braided texture missing`);
+    assert.equal(r.wireUv, true, `${key}: SafetyWire UV missing`);
     assert.equal(r.slackInside, 0, `${key}: slack wire enters frame outside the through-hole`);
     assert.equal(r.tautInside, 0, `${key}: taut wire enters frame outside the through-hole`);
     assert.equal(r.slackInBracket, 0, `${key}: slack wire penetrates the bracket`);
+    assert.equal(r.slackInSecBeam, 0, `${key}: slack wire penetrates the secondary safety beam`);
   }
   geo.link1Nx.forEach(v => assert.ok(v > 0.999, `Link 1 must stand in the YZ plane on the U-bolt (|n.x|=${v})`));
   geo.link2Nz.forEach(v => assert.ok(v > 0.999, `Link 2 must lie in the XY plane for the wire (|n.z|=${v})`));
@@ -131,12 +148,23 @@ try {
     const cx = CompChain.spec.chainXOffset;
     const carBotY = carGrp.position.y - S.CAR_H / 2 - 0.14;
     const zCar = CAR_CTR_Z + CompChain.spec.carBeamZLocal;
-    camera.position.set(cx + 0.85, carBotY - 0.18, zCar + 0.65);
-    controls.target.set(0.10, carBotY - 0.05, zCar);
+    camera.position.set(cx + 0.62, carBotY - 0.18, zCar + 0.12);
+    controls.target.set(cx - 0.10, carBotY - 0.08, zCar - 0.15);
     controls.update();
   });
   await page.waitForTimeout(250);
   await page.screenshot({ path: path.join(OUT, 'car-hitch-closeup.png') });
+
+  await page.evaluate(() => {
+    const cx = CompChain.spec.chainXOffset;
+    const carBotY = carGrp.position.y - S.CAR_H / 2 - 0.14;
+    const zCar = CAR_CTR_Z + CompChain.spec.carBeamZLocal;
+    camera.position.set(cx + 0.36, carBotY - 0.16, zCar - 0.16);
+    controls.target.set(cx, carBotY - 0.13, zCar - 0.13);
+    controls.update();
+  });
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: path.join(OUT, 'car-wire-detail.png') });
 
   await page.evaluate(() => {
     // 후면 우측 사선에서 피트 U-루프와 피트 스크린 하단 통과 간극을 장애물 없이 촬영

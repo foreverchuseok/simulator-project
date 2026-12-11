@@ -1,18 +1,20 @@
-/* 균형체인(보상체인) · 이중체결 어셈블리 (2026-11-27)
-   - 형상 원본: blender/scripts/comp_chain_hitch.py → models/gltf/comp_chain_hitch.glb (extras contractVersion 2)
+/* 균형체인(보상체인) · 이중체결 어셈블리 (2026-11-27, 2026-12-11 카 하부 독립 보조 프레임·와이어 꼬임 갱신)
+   - 형상 원본: blender/scripts/comp_chain_hitch.py → models/gltf/comp_chain_hitch.glb (extras contractVersion 3)
    - 검사기준: [별표22] 엘리베이터 안전기준 9.6.3 · 9.6.4 (추가적인 보호조치 — 체인 연결부와 다른 부재에 연결, 완충기 충돌판 연결 불가)
    - 배치: 완충기 충돌판(±0.12m)을 피해 좌/우 X = ±0.34m 2본 대칭.
-     카 하부(플랫폼 후방 보상체인 횡빔 z_local = -0.78m) ↔ 균형추 하부 빔(CWT_CENTER_Z).
+     카 하부(플랫폼 후방 주 횡빔 z_local = -0.78m + 독립 보조 프레임 z_local = -1.08m) ↔ 균형추 하부 빔(CWT_CENTER_Z).
      피트 스크린 하단 아래 개구부로 통과하며 피트 마감 바닥(Y0 + 0.02m)과 여유 간극 유지.
    - 체결 계약: 1번 링크는 U-볼트 바닥 봉(X 방향)에 걸려 YZ 면, 2번 링크는 XY 면이며 안전 와이어로프가
-     2번 링크 개구를 Z 방향으로 지난다. 와이어는 빔 웹을 앞→뒤 일직선으로 관통한다(프레임 속에 갇히지 않음).
+     2번 링크 개구를 Z 방향으로 지난다.
+     · 균형추: 본체 프레임 빔 웹을 앞→뒤 일직선 관통(브라켓 용접부와 별도 부재).
+     · 카 하부: 주 횡빔(구멍 없음)과 완전히 분리된 독립 보조 프레임(CarSafetyBeam) 전용 U-볼트에 연결.
    - 파단(용접부): 브라켓 + U-볼트 + 1번 링크가 한 덩어리로 이탈한다(U-볼트가 1번 링크를 꿰고 있으므로 따로 떨어지지 않는다).
      이중체결이면 2번 링크가 팽팽해진 와이어(셰이프 키 Taut)에 걸리고 이탈 덩어리는 2번 링크에 매달려 옆으로 넘어간다.
      미설치면 이탈 덩어리가 체인 끝에 달린 채 함께 추락해 더미 맨 위에 얹힌다.
    - 성능: 2본 약 700링크 전체를 단일 THREE.InstancedMesh(드로우콜 +1회)로 렌더링하며 렌더 루프 내 생성 0. */
 const CompChain = (() => {
   const SPEC = Object.freeze({
-    contractVersion: 2,
+    contractVersion: 3,
     chainXOffset: 0.34,       // GLB extras.chainXOffset 와 대조
     carBeamZLocal: -0.78,     // 카 중심 기준 후방 (-0.253 - 0.78 = -1.033m, 플랭크·장죽·피트스크린 간섭 없음)
     loopBottomY: 0.095,       // 피트 마감 바닥(+0.020) 위 +75mm, 피트 스크린 하단 아래 통과
@@ -28,7 +30,9 @@ const CompChain = (() => {
   let ready = false;
   let rootGrp = null;
   let carBeam = null;
+  let carSafetyBeam = null;
   let instMesh = null;
+  let wireTexCache = null;
   let spec = null;
   let totalLen = 0;
   let linksNominal = 0;       // 정상 체인 링크 수 N0 (전 행정 일정)
@@ -78,6 +82,99 @@ const CompChain = (() => {
   // 원본 재질 캐시 (응력/안전 강조 후 정확히 복원)
   const savedMats = new Map();
 
+  // 6연선 아연도금 강선 와이어로프 꼬임 텍스처(map + normalMap) — 1회 생성 후 공유
+  function getSafetyWireTextures() {
+    if (wireTexCache) return wireTexCache;
+    const W = 256, H = 128;
+    const height = new Float32Array(W * H);
+    const cMap = document.createElement('canvas');
+    cMap.width = W; cMap.height = H;
+    const ctxM = cMap.getContext('2d');
+    const imgM = ctxM.createImageData(W, H);
+
+    for (let py = 0; py < H; py++) {
+      const v = py / H;
+      for (let px = 0; px < W; px++) {
+        const u = px / W;
+        // 6개 스트랜드가 u 1피치 동안 정확히 1바퀴 나선 회전(우꼬임 Z-lay, 약 30° 사선, 완전 타일링)
+        let s = ((v - u) * 6) % 1;
+        if (s < 0) s += 1;
+        const hStrand = Math.sin(s * Math.PI);
+        // 보통꼬임(Regular Lay) 스트랜드 내부의 미세 소선 결
+        let sw = (v * 30 + u * 6) % 1;
+        if (sw < 0) sw += 1;
+        const hWire = 0.5 + 0.5 * Math.sin(sw * Math.PI);
+        const h = Math.pow(hStrand, 0.78) * (0.76 + 0.24 * hWire);
+        height[py * W + px] = h;
+
+        // 깊은 골(어두운 강철 음영) ~ 스트랜드 정점(밝은 아연도금 은빛)
+        const shade = Math.pow(h, 0.90);
+        const r = Math.round(28 + shade * 212);
+        const g = Math.round(33 + shade * 212);
+        const b = Math.round(40 + shade * 212);
+        const idx = (py * W + px) * 4;
+        imgM.data[idx] = r;
+        imgM.data[idx + 1] = g;
+        imgM.data[idx + 2] = b;
+        imgM.data[idx + 3] = 255;
+      }
+    }
+    ctxM.putImageData(imgM, 0, 0);
+
+    const cNrm = document.createElement('canvas');
+    cNrm.width = W; cNrm.height = H;
+    const ctxN = cNrm.getContext('2d');
+    const imgN = ctxN.createImageData(W, H);
+    const strength = 5.5;
+    for (let py = 0; py < H; py++) {
+      const ym = (py - 1 + H) % H, yp = (py + 1) % H;
+      for (let px = 0; px < W; px++) {
+        const xm = (px - 1 + W) % W, xp = (px + 1) % W;
+        const dx = (height[py * W + xp] - height[py * W + xm]) * strength;
+        const dy = (height[yp * W + px] - height[ym * W + px]) * strength;
+        const invLen = 1 / Math.hypot(-dx, -dy, 1);
+        const idx = (py * W + px) * 4;
+        imgN.data[idx] = Math.round(((-dx * invLen) * 0.5 + 0.5) * 255);
+        imgN.data[idx + 1] = Math.round(((-dy * invLen) * 0.5 + 0.5) * 255);
+        imgN.data[idx + 2] = Math.round(((invLen) * 0.5 + 0.5) * 255);
+        imgN.data[idx + 3] = 255;
+      }
+    }
+    ctxN.putImageData(imgN, 0, 0);
+
+    const map = new THREE.CanvasTexture(cMap);
+    map.wrapS = map.wrapT = THREE.RepeatWrapping;
+    map.anisotropy = 4;
+    if (THREE.sRGBEncoding) map.encoding = THREE.sRGBEncoding;
+
+    const normalMap = new THREE.CanvasTexture(cNrm);
+    normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping;
+    normalMap.anisotropy = 4;
+
+    wireTexCache = { map, normalMap };
+    return wireTexCache;
+  }
+
+  function applyWireRopeStyle(obj) {
+    const { map, normalMap } = getSafetyWireTextures();
+    obj.traverse(o => {
+      if (!o.isMesh || !o.material) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m || m.name !== 'CompChain_SafetyWire') continue;
+        m.map = map;
+        if ('normalMap' in m) {
+          m.normalMap = normalMap;
+          if (m.normalScale) m.normalScale.set(1.8, 1.8);
+        }
+        if (m.color) m.color.setHex(0xffffff);
+        if (typeof m.metalness === 'number') m.metalness = 0.62;
+        if (typeof m.roughness === 'number') m.roughness = 0.44;
+        m.needsUpdate = true;
+      }
+    });
+  }
+
   // GLB 노드는 `_Cwt`/`_Car` 접미어가 붙는다(Blender 고유 이름) — 접두어로 찾는다.
   const part = (grp, base) => grp.children.find(c => c.name.startsWith(base)) || null;
 
@@ -96,6 +193,7 @@ const CompChain = (() => {
       }
     });
     const safetyWire = part(grp, 'SafetyWire');
+    if (safetyWire) applyWireRopeStyle(safetyWire);
     const wireMeshes = [];
     // 모프 타깃 메시가 그림자를 드리우면 그림자 캐시(environment.js installShadowCache)가 매 프레임 그림자를 다시 그린다.
     // Ø8.4 와이어·클립 그림자는 거의 보이지 않으므로 그림자만 끈다(받는 그림자는 유지).
@@ -171,7 +269,7 @@ const CompChain = (() => {
     const pf = carGrp.getObjectByName('carPlatform');
     const pfBotY = pf?.userData?.bottomY ?? (-S.CAR_H / 2 - 0.08);
 
-    new THREE.GLTFLoader().load('models/gltf/comp_chain_hitch.glb', gltf => {
+    new THREE.GLTFLoader().load('models/gltf/comp_chain_hitch.glb?v=3', gltf => {
       const glbRoot = gltf.scene.getObjectByName('CompChainRoot');
       const extras = glbRoot?.userData || {};
       if (extras.contractVersion !== SPEC.contractVersion || Math.abs((extras.chainXOffset ?? 0) - SPEC.chainXOffset) > 1e-4 ||
@@ -182,7 +280,7 @@ const CompChain = (() => {
       spec = extras;
       carBeamBotYLocal = pfBotY - spec.carBeamH;
 
-      // 1. 카 하부 보상체인 전용 횡빔 장착 (플랫폼 종통 보강 채널 하면에 볼트 체결)
+      // 1. 카 하부 주 체결 횡빔 + 이중체결 전용 독립 보조 프레임 장착 (플랫폼 종통 보강 채널에 각각 별도 볼트 체결)
       const beamTpl = glbRoot.getObjectByName('CarCrossBeam');
       if (beamTpl) {
         carBeam = beamTpl.clone(true);
@@ -190,6 +288,14 @@ const CompChain = (() => {
         carBeam.position.set(0, pfBotY, SPEC.carBeamZLocal);
         carBeam.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
         carGrp.add(carBeam);
+      }
+      const secBeamTpl = glbRoot.getObjectByName('CarSafetyBeam');
+      if (secBeamTpl && typeof spec.carSecZOffset === 'number') {
+        carSafetyBeam = secBeamTpl.clone(true);
+        carSafetyBeam.name = 'compChainCarSafetyBeam';
+        carSafetyBeam.position.set(0, pfBotY, SPEC.carBeamZLocal + spec.carSecZOffset);
+        carSafetyBeam.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+        carGrp.add(carSafetyBeam);
       }
 
       // 2. 체인 링크 형상
@@ -266,6 +372,7 @@ const CompChain = (() => {
 
   function setDualProtection(on) {
     dualProtection = !!on;
+    if (carSafetyBeam) carSafetyBeam.visible = dualProtection;
     for (const h of Object.values(hitches)) {
       if (!h) continue;
       if (h.safetyWire) h.safetyWire.visible = dualProtection;
@@ -567,7 +674,8 @@ const CompChain = (() => {
       pitFloorClearance: loopBottom - pitTopY - spec.linkOuterW / 2,
       yAtScreen,
       pitScreenClearance: screenBotY - (yAtScreen + spec.linkOuterW / 2),
-      hitchesReady: Object.values(hitches).every(Boolean)
+      hitchesReady: Object.values(hitches).every(Boolean),
+      carSafetyBeamReady: !!carSafetyBeam
     };
   }
 
@@ -584,8 +692,9 @@ const CompChain = (() => {
     get root() { return rootGrp; },
     get hitches() { return hitches; },
     get brokenHitch() { return brokenGrp; },
+    get carSafetyBeam() { return carSafetyBeam; },
     get glowTargets() {
-      return [cwtGlowTarget, carGlowTarget, carBeam].filter(Boolean);
+      return [cwtGlowTarget, carGlowTarget, carBeam, carSafetyBeam].filter(Boolean);
     },
     get cwtGlowTarget() { return cwtGlowTarget; },
     get carGlowTarget() { return carGlowTarget; },
